@@ -1,11 +1,15 @@
 from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
-from django.test import TestCase, Client, override_settings
+from django.core.cache import cache
+from django.test import RequestFactory, SimpleTestCase, TestCase, Client, override_settings
 from django.urls import reverse
 from django.contrib.auth import get_user_model
 from .models import HelseIDProfile
 from .checks import check_helseid_settings
-from .utils import CustomPrivateKeyJwt
+from .utils import CustomPrivateKeyJwt, get_helseid_client
+from jwskate import InvalidSignature, Jwk, Jwt
+from requests_oauth2client import AuthorizationResponse, BearerToken
+from requests_oauth2client.tokens import MismatchingIdTokenAlg
 
 # Create your tests here.
 
@@ -291,3 +295,84 @@ class CustomPrivateKeyJwtTests(TestCase):
             sts_url=sts_url,
         )
         self.assertEqual(auth.sts_url, sts_url)
+
+
+class IdTokenSigningAlgTests(SimpleTestCase):
+    """Validates real tokens with a client from get_helseid_client (no network)."""
+
+    ISSUER = 'https://helseid-sts.test.nhn.no'
+    HELSEID = {
+        'CLIENT_ID': 'test-client',
+        'CLIENT_SECRET': CustomPrivateKeyJwtTests.JWK,
+        'SCOPE': ['openid'],
+        'ENVIRONMENT': 'test',
+    }
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.sts_key = Jwk.generate(kty='RSA', key_size=2048, kid='sts-key')
+
+    def setUp(self):
+        cache.clear()
+        self.addCleanup(cache.clear)
+
+    def _client(self, jwks_algs=('PS256', 'RS256'), **extra_settings):
+        metadata = MagicMock()
+        metadata.json.return_value = {
+            'issuer': self.ISSUER,
+            'token_endpoint': f'{self.ISSUER}/connect/token',
+            'jwks_uri': f'{self.ISSUER}/.well-known/openid-configuration/jwks',
+        }
+        # HelseID lists the same key (same kid) once per algorithm.
+        public_key = dict(self.sts_key.public_jwk())
+        jwks = MagicMock()
+        jwks.json.return_value = {
+            'keys': [{**public_key, 'alg': alg, 'use': 'sig'} for alg in jwks_algs]
+        }
+        with (
+            override_settings(HELSEID={**self.HELSEID, **extra_settings}),
+            patch('helseid.utils.requests.get', return_value=metadata),
+            patch('requests.Session.get', return_value=jwks),
+        ):
+            return get_helseid_client(RequestFactory().get('/login/'))
+
+    def _validate(self, client, alg, key=None):
+        now = int(datetime.now(timezone.utc).timestamp())
+        id_token = Jwt.sign(
+            claims={
+                'iss': self.ISSUER,
+                'aud': 'test-client',
+                'sub': 'user-1',
+                'nonce': 'nonce',
+                'iat': now,
+                'exp': now + 300,
+            },
+            key=key or self.sts_key,
+            alg=alg,
+        )
+        token = BearerToken(access_token='access-token', id_token=str(id_token))
+        az_response = AuthorizationResponse(code='code', nonce='nonce', issuer=self.ISSUER)
+        return token.validate_id_token(client, az_response)
+
+    def test_ps256_is_accepted_in_either_jwks_order(self):
+        for algs in (('PS256', 'RS256'), ('RS256', 'PS256')):
+            with self.subTest(jwks_algs=algs):
+                token = self._validate(self._client(jwks_algs=algs), 'PS256')
+                self.assertEqual(token.id_token.subject, 'user-1')
+
+    def test_other_algorithms_are_rejected_by_default(self):
+        for alg in ('RS256', 'PS512'):
+            with self.subTest(alg=alg), self.assertRaises(MismatchingIdTokenAlg):
+                self._validate(self._client(), alg)
+
+    def test_forged_signature_is_rejected(self):
+        forged_key = Jwk.generate(kty='RSA', key_size=2048, kid='sts-key')
+        with self.assertRaises(InvalidSignature):
+            self._validate(self._client(), 'PS256', key=forged_key)
+
+    def test_setting_overrides_the_expected_algorithm(self):
+        client = self._client(ID_TOKEN_SIGNING_ALG='RS256')
+        self.assertEqual(self._validate(client, 'RS256').id_token.subject, 'user-1')
+        with self.assertRaises(MismatchingIdTokenAlg):
+            self._validate(client, 'PS256')
