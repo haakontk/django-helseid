@@ -1,196 +1,292 @@
 from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
-from django.core.cache import cache
-from django.test import RequestFactory, SimpleTestCase, TestCase, Client, override_settings
-from django.urls import reverse
+
+import requests
 from django.contrib.auth import get_user_model
-from .models import HelseIDProfile
-from .checks import check_helseid_settings
-from .utils import CustomPrivateKeyJwt, get_helseid_client
+from django.core.cache import cache
+from django.test import Client, RequestFactory, SimpleTestCase, TestCase, override_settings
+from django.urls import reverse
 from jwskate import InvalidSignature, Jwk, Jwt
-from requests_oauth2client import AuthorizationResponse, BearerToken
+from requests_oauth2client import AuthorizationResponse, BearerToken, DPoPToken, OAuth2Client
+from requests_oauth2client.exceptions import InvalidGrant
+from requests_oauth2client.serializers import AuthorizationRequestSerializer
 from requests_oauth2client.tokens import MismatchingIdTokenAlg
 
-# Create your tests here.
+from .backends import HPR_NUMBER_CLAIM, HelseIDBackend
+from .checks import check_helseid_settings
+from .models import HelseIDProfile
+from .utils import HPR_NUMBER_SCOPE, REQUEST_TIMEOUT, CustomPrivateKeyJwt, get_helseid_client
+from .views import _authorization_request
 
+ISSUER = 'https://helseid-sts.test.nhn.no'
+STS_KEY = Jwk.generate(kty='RSA', key_size=2048, kid='sts-key')
+CLIENT_JWK = dict(Jwk.generate(kty='EC', crv='P-256', alg='ES256', kid='test-key-1'))
+HELSEID_SETTINGS = {
+    'CLIENT_ID': 'test-client',
+    'CLIENT_SECRET': CLIENT_JWK,
+    'SCOPE': ['openid'],
+    'ENVIRONMENT': 'test',
+}
+
+
+def make_client(jwks_algs=('PS256', 'RS256'), **extra_settings):
+    """A client from get_helseid_client, with HelseID's responses mocked (no network)."""
+    cache.clear()
+    metadata = MagicMock()
+    metadata.json.return_value = {
+        'issuer': ISSUER,
+        'authorization_endpoint': f'{ISSUER}/connect/authorize',
+        'token_endpoint': f'{ISSUER}/connect/token',
+        'pushed_authorization_request_endpoint': f'{ISSUER}/connect/par',
+        'jwks_uri': f'{ISSUER}/.well-known/openid-configuration/jwks',
+        'authorization_response_iss_parameter_supported': True,
+    }
+    # HelseID lists the same key (same kid) once per algorithm.
+    public_key = dict(STS_KEY.public_jwk())
+    jwks = MagicMock()
+    jwks.json.return_value = {'keys': [{**public_key, 'alg': alg, 'use': 'sig'} for alg in jwks_algs]}
+    try:
+        with (
+            override_settings(HELSEID={**HELSEID_SETTINGS, **extra_settings}),
+            patch('helseid.utils.requests.get', return_value=metadata) as get_metadata,
+            patch('requests.Session.get', return_value=jwks) as get_jwks,
+        ):
+            client = get_helseid_client(RequestFactory().get('/login/'))
+    finally:
+        cache.clear()
+    assert get_metadata.call_args.kwargs['timeout'] == REQUEST_TIMEOUT
+    assert get_jwks.call_args.kwargs['timeout'] == REQUEST_TIMEOUT
+    return client
+
+
+def make_id_token(alg='PS256', key=STS_KEY, **claims):
+    now = int(datetime.now(timezone.utc).timestamp())
+    claims = {
+        'iss': ISSUER,
+        'aud': 'test-client',
+        'sub': 'user-1',
+        'nonce': 'nonce',
+        'iat': now,
+        'exp': now + 300,
+        'auth_time': now,
+        **claims,
+    }
+    return str(Jwt.sign({k: v for k, v in claims.items() if v is not None}, key=key, alg=alg))
+
+
+@override_settings(
+    AUTHENTICATION_BACKENDS=['helseid.backends.HelseIDBackend'],
+    LOGIN_REDIRECT_URL='/',
+)
 class HelseIDAuthTests(TestCase):
+    """Runs the real views; only HelseID's HTTP responses are replaced."""
+
     def setUp(self):
-        self.client = Client()
+        self.client = Client(raise_request_exception=False)
         self.user = get_user_model().objects.create_user(username='testuser')
-        self.dpop_key_dict = {
-            'kty': 'EC',
-            'crv': 'P-256',
-            'x': 'V2YY4UJO2SAhehNmAjU2tKmzzL5msWBw1pFXxMALU1E',
-            'y': '0YCPJbMbrzI9pJzdbgIfzeLZnVl88AJmnaXjDJI-fp0',
-            'd': 'mo6HyZ1JmX6BmqfnfqiQhdRKN5z9X45q5RyNmKEciCk',
-            'alg': 'ES256'
-        }
+        self.oauth_client = make_client()
+        with override_settings(HELSEID=HELSEID_SETTINGS):
+            self.az_request = _authorization_request(self.oauth_client)
 
-    @override_settings(LOGIN_REDIRECT_URL='/')
-    @patch('helseid.views.AuthorizationRequestSerializer')
-    @patch('helseid.views.get_helseid_client')
-    @patch('helseid.views.authenticate')
-    def test_session_expiry_is_two_hours_from_auth_time(self, mock_authenticate, mock_get_client, mock_serializer_class):
-        # Mock the HelseID client
-        mock_client = MagicMock()
-        mock_get_client.return_value = mock_client
-
-        # Mock authorization flow
-        mock_az_request = MagicMock()
-        mock_serializer_class.return_value.loads.return_value = mock_az_request
-        mock_az_request.validate_callback.return_value = MagicMock()
-
-        mock_token = MagicMock()
-        mock_client.authorization_code.return_value = mock_token
-        mock_token.validate_id_token.side_effect = TypeError("Simulated library bug")
-
-        mock_id_token = MagicMock()
-        mock_token.id_token = mock_id_token
-
-        # Setup ID Token data
-        auth_time = datetime.now(timezone.utc)
-        mock_id_token.auth_datetime = auth_time
-        mock_id_token.subject = "test_subject"
-        mock_id_token.get_claim.return_value = "test_value"
-
-        # Mock authenticate to return the user
-        # We must set the backend so login() works
-        self.user.backend = 'django.contrib.auth.backends.ModelBackend'
-        mock_authenticate.return_value = self.user
-
-        # Setup session
+    def _store_az_request(self):
         session = self.client.session
-        session['helseid_az_request'] = 'dummy_serialized_request'
-        session['helseid_dpop_key'] = self.dpop_key_dict
+        session['helseid_az_request'] = AuthorizationRequestSerializer().dumps(self.az_request).decode()
         session.save()
 
-        # Perform request
-        url = reverse('auth')
-        response = self.client.get(url, {'code': 'code', 'state': 'state'})
-
-        # Assert redirect to home
-        self.assertRedirects(response, reverse('home'))
-
-        # Verify authorization_code was called with validate=False and the dpop_key
-        mock_client.authorization_code.assert_called_once()
-        _, kwargs = mock_client.authorization_code.call_args
-        self.assertFalse(kwargs.get('validate'), "Validation should be disabled to bypass library bug")
-
-        # Verify session expiry
-        expected_expiry = auth_time + timedelta(hours=2)
-        actual_expiry = self.client.session.get_expiry_date()
-        
-        self.assertAlmostEqual(
-            actual_expiry, 
-            expected_expiry, 
-            delta=timedelta(seconds=5),
-            msg="Session expiry should be 2 hours from auth_datetime"
+    def _callback(self, params=None, token_error=None, id_token=None, token_type='DPoP', **token_kwargs):
+        """Send the browser back from HelseID and return our response."""
+        self._store_az_request()
+        token_kwargs.setdefault('nonce', self.az_request.nonce)
+        token = DPoPToken(
+            access_token='access-token',
+            id_token=id_token or make_id_token(**token_kwargs),
+            _dpop_key=self.az_request.dpop_key,
+            token_type=token_type,
         )
+        query = {'code': 'code', 'state': self.az_request.state, 'iss': ISSUER, **(params or {})}
+        query = {k: v for k, v in query.items() if v is not None}
+        with (
+            patch('helseid.views.get_helseid_client', return_value=self.oauth_client),
+            patch.object(OAuth2Client, 'authorization_code', side_effect=token_error, return_value=token),
+        ):
+            return self.client.get(reverse('auth'), query)
 
+    def assertLoginRejected(self, response, status):
+        self.assertEqual(response.status_code, status)
+        self.assertNotIn('_auth_user_id', self.client.session)
 
-    @override_settings(AUTHENTICATION_BACKENDS=['helseid.backends.HelseIDBackend'], LOGIN_REDIRECT_URL='/')
-    @patch('helseid.views.AuthorizationRequestSerializer')
-    @patch('helseid.views.get_helseid_client')
-    def test_full_authentication_flow_creates_user_and_logs_in(self, mock_get_client, mock_serializer_class):
-        # Mock the HelseID client
-        mock_client = MagicMock()
-        mock_get_client.return_value = mock_client
-
-        # Mock authorization flow objects
-        mock_az_request = MagicMock()
-        mock_serializer_class.return_value.loads.return_value = mock_az_request
-        mock_az_request.validate_callback.return_value = MagicMock()
-
-        mock_token = MagicMock()
-        mock_client.authorization_code.return_value = mock_token
-        mock_token.validate_id_token.side_effect = TypeError("Simulated library bug")
-
-        mock_id_token = MagicMock()
-        mock_token.id_token = mock_id_token
-
-        # Setup ID Token data
-        mock_id_token.subject = "new_test_subject"
-        mock_id_token.auth_datetime = datetime.now(timezone.utc)
-
-        def get_claim_side_effect(claim):
-            claims = {
-                "given_name": "Test",
-                "family_name": "User",
-                "middle_name": None,
-                "helseid://claims/hpr/hpr_number": "123456789"
-            }
-            return claims.get(claim)
-
-        mock_id_token.get_claim.side_effect = get_claim_side_effect
-
-        # Setup session
-        session = self.client.session
-        session['helseid_az_request'] = 'dummy_serialized_request'
-        session['helseid_dpop_key'] = self.dpop_key_dict
-        session.save()
-
-        # Perform request
-        url = reverse('auth')
-        response = self.client.get(url, {'code': 'auth_code', 'state': 'state'})
-
-        # Assertions
+    def test_login_creates_user_and_profile(self):
+        response = self._callback(
+            sub='new-subject', given_name='Test', family_name='User',
+            **{'helseid://claims/hpr/hpr_number': '123456789'},
+        )
         self.assertRedirects(response, reverse('home'))
-        
-        # Check if user was created
-        user_model = get_user_model()
-        self.assertTrue(user_model.objects.filter(username="new_test_subject").exists())
-        user = user_model.objects.get(username="new_test_subject")
-        
-        # Check if user is logged in (session contains user id)
+        user = get_user_model().objects.get(username='new-subject')
+        self.assertEqual((user.first_name, user.last_name), ('Test', 'User'))
+        self.assertEqual(user.helseidprofile.subject, 'new-subject')
+        self.assertEqual(user.helseidprofile.hpr_number, '123456789')
         self.assertEqual(int(self.client.session['_auth_user_id']), user.pk)
 
-        # Check HelseIDProfile creation
-        profile = HelseIDProfile.objects.get(user=user)
-        self.assertEqual(profile.subject, "new_test_subject")
-        self.assertEqual(profile.hpr_number, "123456789")
+    def test_session_expiry_is_two_hours_from_auth_time(self):
+        auth_time = datetime.now(timezone.utc) - timedelta(minutes=10)
+        self._callback(auth_time=int(auth_time.timestamp()))
+        self.assertAlmostEqual(
+            self.client.session.get_expiry_date(),
+            auth_time + timedelta(hours=2),
+            delta=timedelta(seconds=5),
+        )
 
     @override_settings(LOGIN_REDIRECT_URL='/custom/dashboard/')
-    @patch('helseid.views.AuthorizationRequestSerializer')
-    @patch('helseid.views.get_helseid_client')
-    @patch('helseid.views.authenticate')
-    def test_custom_login_redirect_url(self, mock_authenticate, mock_get_client, mock_serializer_class):
-        # Mock the HelseID client
-        mock_client = MagicMock()
-        mock_get_client.return_value = mock_client
+    def test_custom_login_redirect_url(self):
+        self.assertRedirects(self._callback(), '/custom/dashboard/', fetch_redirect_response=False)
 
-        # Mock authorization flow
-        mock_az_request = MagicMock()
-        mock_serializer_class.return_value.loads.return_value = mock_az_request
-        mock_az_request.validate_callback.return_value = MagicMock()
+    def test_inactive_user_cannot_log_in(self):
+        self.user.is_active = False
+        self.user.save()
+        HelseIDProfile.objects.create(user=self.user, subject='user-1')
+        self.assertLoginRejected(self._callback(), 403)
 
-        mock_token = MagicMock()
-        mock_client.authorization_code.return_value = mock_token
-        mock_token.validate_id_token.side_effect = TypeError("Simulated library bug")
+    def test_deactivated_user_loses_existing_session(self):
+        self.assertEqual(HelseIDBackend().get_user(self.user.pk), self.user)
+        self.user.is_active = False
+        self.user.save()
+        self.assertIsNone(HelseIDBackend().get_user(self.user.pk))
 
-        mock_id_token = MagicMock()
-        mock_token.id_token = mock_id_token
+    def test_failed_profile_creation_leaves_no_user(self):
+        with patch('helseid.backends.HelseIDProfile.objects.create', side_effect=RuntimeError):
+            self._callback()
+        self.assertFalse(get_user_model().objects.filter(username='user-1').exists())
 
-        # Setup ID Token data
-        mock_id_token.auth_datetime = datetime.now(timezone.utc)
-        mock_id_token.subject = "test_subject"
-        mock_id_token.get_claim.return_value = "test_value"
+    def test_invalid_id_tokens_are_rejected(self):
+        forged_key = Jwk.generate(kty='RSA', key_size=2048, kid='sts-key')
+        cases = {
+            'wrong issuer': {'iss': 'https://evil.example'},
+            'missing issuer': {'iss': None},
+            'wrong audience': {'aud': 'other-client'},
+            'wrong nonce': {'nonce': 'other'},
+            'missing nonce': {'nonce': None},
+            'expired': {'exp': 1},
+            'missing audience': {'aud': None},
+            'extra audience': {'aud': ['test-client', 'other-client']},
+            'missing subject': {'sub': None},
+            'missing expiry': {'exp': None},
+            'missing iat': {'iat': None},
+            'iat in the future': {'iat': 9999999999},
+            'auth_time in the future': {'auth_time': 9999999999},
+            'auth_time too old': {'auth_time': 1760000000},
+            'missing auth_time': {'auth_time': None},
+            'malformed auth_time': {'auth_time': 'now'},
+            'forged signature': {'key': forged_key},
+            'wrong algorithm': {'alg': 'RS256'},
+        }
+        for name, kwargs in cases.items():
+            with self.subTest(name):
+                self.assertLoginRejected(self._callback(**kwargs), 403)
+        self.assertFalse(HelseIDProfile.objects.exists())
 
-        # Mock authenticate to return the user
-        self.user.backend = 'django.contrib.auth.backends.ModelBackend'
-        mock_authenticate.return_value = self.user
+    def test_access_token_must_be_dpop_bound(self):
+        self.assertLoginRejected(self._callback(token_type='Bearer'), 403)
 
-        # Setup session
-        session = self.client.session
-        session['helseid_az_request'] = 'dummy_serialized_request'
-        session['helseid_dpop_key'] = self.dpop_key_dict
-        session.save()
+    def test_session_lifetime_setting(self):
+        auth_time = datetime.now(timezone.utc) - timedelta(minutes=10)
+        with override_settings(HELSEID={**HELSEID_SETTINGS, 'SESSION_LIFETIME': 1800}):
+            self._callback(auth_time=int(auth_time.timestamp()))
+        self.assertAlmostEqual(
+            self.client.session.get_expiry_date(),
+            auth_time + timedelta(minutes=30),
+            delta=timedelta(seconds=5),
+        )
 
-        # Perform request
-        url = reverse('auth')
-        response = self.client.get(url, {'code': 'code', 'state': 'state'})
+    def test_authentication_older_than_the_session_lifetime_is_rejected(self):
+        auth_time = datetime.now(timezone.utc) - timedelta(minutes=10)
+        with override_settings(HELSEID={**HELSEID_SETTINGS, 'SESSION_LIFETIME': 300}):
+            self.assertLoginRejected(self._callback(auth_time=int(auth_time.timestamp())), 403)
 
-        # Assert redirect to custom URL
-        self.assertRedirects(response, '/custom/dashboard/', fetch_redirect_response=False)
+    def _login_with_hpr(self, hpr_number, scope):
+        with override_settings(HELSEID={**HELSEID_SETTINGS, 'SCOPE': scope}):
+            response = self._callback(**{HPR_NUMBER_CLAIM: hpr_number})
+        self.assertEqual(response.status_code, 302)
+        return HelseIDProfile.objects.get(subject='user-1').hpr_number
+
+    def test_hpr_number_follows_helseid_on_every_login(self):
+        scope = ['openid', HPR_NUMBER_SCOPE]
+        self.assertEqual(self._login_with_hpr('111', scope), '111')
+        with self.assertLogs('helseid', 'WARNING') as logs:
+            self.assertEqual(self._login_with_hpr('222', scope), '222')
+            self.assertIsNone(self._login_with_hpr(None, scope))
+        self.assertNotIn('222', ''.join(logs.output))
+        for invalid in ('', 333, ['333']):
+            with self.subTest(invalid):
+                self.assertIsNone(self._login_with_hpr(invalid, scope))
+
+    def test_hpr_number_is_kept_without_the_scope(self):
+        HelseIDProfile.objects.create(user=self.user, subject='user-1', hpr_number='111')
+        self.assertEqual(self._login_with_hpr(None, ['openid']), '111')
+
+    def test_type_error_during_validation_is_not_ignored(self):
+        with patch.object(BearerToken, 'validate_id_token', side_effect=TypeError):
+            self.assertLoginRejected(self._callback(), 500)
+
+    def test_cancelled_login(self):
+        response = self._callback({'code': None, 'error': 'access_denied'})
+        self.assertLoginRejected(response, 403)
+
+    def test_invalid_callbacks_are_rejected(self):
+        for params in ({'state': 'other'}, {'state': None}, {'code': None}, {'iss': 'https://evil.example'}, {'iss': None}):
+            with self.subTest(params):
+                self.assertLoginRejected(self._callback(params), 400)
+
+    def test_unknown_callback_parameters_are_ignored(self):
+        response = self._callback({'nonce': 'x', 'issuer': 'https://evil.example', 'dpop_key': 'x'})
+        self.assertRedirects(response, reverse('home'))
+
+    def test_az_request_is_single_use(self):
+        for params in ({}, {'state': 'other'}, {'error': 'access_denied'}):
+            with self.subTest(params):
+                self._callback(params)
+                self.assertNotIn('helseid_az_request', self.client.session)
+                self.assertEqual(self.client.get(reverse('auth'), {'code': 'code'}).status_code, 400)
+
+    def test_token_endpoint_errors(self):
+        error = InvalidGrant(MagicMock(), self.oauth_client, 'invalid_grant')
+        self.assertLoginRejected(self._callback(token_error=error), 400)
+        self.assertLoginRejected(self._callback(token_error=requests.ConnectionError()), 502)
+
+    def test_secrets_are_not_logged(self):
+        with self.assertLogs('helseid', 'WARNING') as logs:
+            self._callback({'state': 'other'})
+            self._callback(iss='https://evil.example')
+        output = '\n'.join(logs.output)
+        for secret in (self.az_request.state, self.az_request.nonce, 'access-token', 'eyJ'):
+            self.assertNotIn(secret, output)
+
+    def test_auth_response_is_not_cached(self):
+        self.assertIn('no-store', self._callback()['Cache-Control'])
+
+    @override_settings(HELSEID=HELSEID_SETTINGS)
+    def test_login_redirects_to_helseid_and_is_not_cached(self):
+        par_response = MagicMock(uri=f'{ISSUER}/connect/authorize?request_uri=x')
+        with (
+            patch('helseid.views.get_helseid_client', return_value=self.oauth_client),
+            patch.object(OAuth2Client, 'pushed_authorization_request', return_value=par_response),
+        ):
+            response = self.client.get(reverse('login'))
+        self.assertRedirects(response, par_response.uri, fetch_redirect_response=False)
+        self.assertIn('no-store', response['Cache-Control'])
+        self.assertIn('helseid_az_request', self.client.session)
+
+    @override_settings(HELSEID=HELSEID_SETTINGS)
+    def test_login_errors_do_not_log_the_response_body(self):
+        error = InvalidGrant(MagicMock(text='secret-body'), self.oauth_client, 'invalid_request')
+        for exception, status in ((error, 500), (requests.ConnectionError(), 502)):
+            with (
+                self.subTest(status),
+                patch('helseid.views.get_helseid_client', return_value=self.oauth_client),
+                patch.object(OAuth2Client, 'pushed_authorization_request', side_effect=exception),
+                self.assertLogs('helseid', 'ERROR') as logs,
+            ):
+                self.assertEqual(self.client.get(reverse('login')).status_code, status)
+                self.assertNotIn('secret-body', '\n'.join(logs.output))
 
     def test_logout_view_clears_session(self):
         self.client.force_login(self.user)
@@ -277,102 +373,65 @@ class HelseIDSystemCheckTests(TestCase):
         errors = check_helseid_settings(None)
         self.assertFalse(any(e.id == 'helseid.W001' for e in errors))
 
+    def test_session_lifetime_check(self):
+        for value, valid in ((60, True), (0, False), (-1, False), ('60', False), (True, False), (None, False)):
+            with self.subTest(value), override_settings(HELSEID={**HELSEID_SETTINGS, 'SESSION_LIFETIME': value}):
+                self.assertEqual('helseid.E004' not in {e.id for e in check_helseid_settings(None)}, valid)
 
-class CustomPrivateKeyJwtTests(TestCase):
-    JWK = {
-        'kty': 'EC', 'crv': 'P-256', 'alg': 'ES256', 'kid': 'test-key-1',
-        'x': 'V2YY4UJO2SAhehNmAjU2tKmzzL5msWBw1pFXxMALU1E',
-        'y': '0YCPJbMbrzI9pJzdbgIfzeLZnVl88AJmnaXjDJI-fp0',
-        'd': 'mo6HyZ1JmX6BmqfnfqiQhdRKN5z9X45q5RyNmKEciCk',
-    }
+    def test_session_setting_warnings(self):
+        cases = (
+            ({'SESSION_ENGINE': 'django.contrib.sessions.backends.signed_cookies'}, 'helseid.W002'),
+            ({'SESSION_COOKIE_SAMESITE': 'Strict'}, 'helseid.W003'),
+            ({'SESSION_COOKIE_SAMESITE': 'None'}, 'helseid.W004'),
+            ({'SESSION_COOKIE_SAMESITE': False}, 'helseid.W004'),
+        )
+        ids = {'helseid.W002', 'helseid.W003', 'helseid.W004'}
+        self.assertFalse(ids & {e.id for e in check_helseid_settings(None)})
+        for overrides, expected in cases:
+            with self.subTest(overrides), override_settings(**overrides):
+                self.assertEqual(ids & {e.id for e in check_helseid_settings(None)}, {expected})
 
+
+class CustomPrivateKeyJwtTests(SimpleTestCase):
     def test_instantiation_sets_sts_url(self):
-        sts_url = 'https://helseid-sts.test.nhn.no'
         auth = CustomPrivateKeyJwt(
             client_id='test-client',
-            private_jwk=self.JWK,
+            private_jwk=CLIENT_JWK,
             lifetime=10,
-            sts_url=sts_url,
+            sts_url=ISSUER,
         )
-        self.assertEqual(auth.sts_url, sts_url)
+        self.assertEqual(auth.sts_url, ISSUER)
+
+
+class GetHelseIDClientTests(SimpleTestCase):
+    def test_missing_public_keys_are_an_error(self):
+        with self.assertRaises(RuntimeError):
+            make_client(jwks_algs=())
 
 
 class IdTokenSigningAlgTests(SimpleTestCase):
-    """Validates real tokens with a client from get_helseid_client (no network)."""
-
-    ISSUER = 'https://helseid-sts.test.nhn.no'
-    HELSEID = {
-        'CLIENT_ID': 'test-client',
-        'CLIENT_SECRET': CustomPrivateKeyJwtTests.JWK,
-        'SCOPE': ['openid'],
-        'ENVIRONMENT': 'test',
-    }
-
-    @classmethod
-    def setUpClass(cls):
-        super().setUpClass()
-        cls.sts_key = Jwk.generate(kty='RSA', key_size=2048, kid='sts-key')
-
-    def setUp(self):
-        cache.clear()
-        self.addCleanup(cache.clear)
-
-    def _client(self, jwks_algs=('PS256', 'RS256'), **extra_settings):
-        metadata = MagicMock()
-        metadata.json.return_value = {
-            'issuer': self.ISSUER,
-            'token_endpoint': f'{self.ISSUER}/connect/token',
-            'jwks_uri': f'{self.ISSUER}/.well-known/openid-configuration/jwks',
-        }
-        # HelseID lists the same key (same kid) once per algorithm.
-        public_key = dict(self.sts_key.public_jwk())
-        jwks = MagicMock()
-        jwks.json.return_value = {
-            'keys': [{**public_key, 'alg': alg, 'use': 'sig'} for alg in jwks_algs]
-        }
-        with (
-            override_settings(HELSEID={**self.HELSEID, **extra_settings}),
-            patch('helseid.utils.requests.get', return_value=metadata),
-            patch('requests.Session.get', return_value=jwks),
-        ):
-            return get_helseid_client(RequestFactory().get('/login/'))
-
-    def _validate(self, client, alg, key=None):
-        now = int(datetime.now(timezone.utc).timestamp())
-        id_token = Jwt.sign(
-            claims={
-                'iss': self.ISSUER,
-                'aud': 'test-client',
-                'sub': 'user-1',
-                'nonce': 'nonce',
-                'iat': now,
-                'exp': now + 300,
-            },
-            key=key or self.sts_key,
-            alg=alg,
-        )
-        token = BearerToken(access_token='access-token', id_token=str(id_token))
-        az_response = AuthorizationResponse(code='code', nonce='nonce', issuer=self.ISSUER)
-        return token.validate_id_token(client, az_response)
+    def _validate(self, client, alg, key=STS_KEY):
+        token = BearerToken(access_token='access-token', id_token=make_id_token(alg, key))
+        return token.validate_id_token(client, AuthorizationResponse(code='code', nonce='nonce', issuer=ISSUER))
 
     def test_ps256_is_accepted_in_either_jwks_order(self):
         for algs in (('PS256', 'RS256'), ('RS256', 'PS256')):
             with self.subTest(jwks_algs=algs):
-                token = self._validate(self._client(jwks_algs=algs), 'PS256')
+                token = self._validate(make_client(jwks_algs=algs), 'PS256')
                 self.assertEqual(token.id_token.subject, 'user-1')
 
     def test_other_algorithms_are_rejected_by_default(self):
         for alg in ('RS256', 'PS512'):
             with self.subTest(alg=alg), self.assertRaises(MismatchingIdTokenAlg):
-                self._validate(self._client(), alg)
+                self._validate(make_client(), alg)
 
     def test_forged_signature_is_rejected(self):
         forged_key = Jwk.generate(kty='RSA', key_size=2048, kid='sts-key')
         with self.assertRaises(InvalidSignature):
-            self._validate(self._client(), 'PS256', key=forged_key)
+            self._validate(make_client(), 'PS256', key=forged_key)
 
     def test_setting_overrides_the_expected_algorithm(self):
-        client = self._client(ID_TOKEN_SIGNING_ALG='RS256')
+        client = make_client(ID_TOKEN_SIGNING_ALG='RS256')
         self.assertEqual(self._validate(client, 'RS256').id_token.subject, 'user-1')
         with self.assertRaises(MismatchingIdTokenAlg):
             self._validate(client, 'PS256')

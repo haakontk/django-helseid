@@ -1,7 +1,7 @@
 from django.core import checks
 from django.conf import settings
 
-from .utils import HELSEID_ENVIRONMENTS
+from .utils import DEFAULT_SESSION_LIFETIME, HELSEID_ENVIRONMENTS
 
 
 def check_helseid_settings(app_configs, **kwargs):
@@ -25,6 +25,16 @@ def check_helseid_settings(app_configs, **kwargs):
                         id=f'helseid.E002_{key}',
                     )
                 )
+
+        lifetime = settings.HELSEID.get('SESSION_LIFETIME', DEFAULT_SESSION_LIFETIME)
+        if type(lifetime) is not int or lifetime <= 0:
+            errors.append(
+                checks.Error(
+                    "HELSEID['SESSION_LIFETIME'] must be a positive whole number of seconds.",
+                    obj='settings',
+                    id='helseid.E004',
+                )
+            )
 
         has_environment = 'ENVIRONMENT' in settings.HELSEID
         has_url = 'SERVER_METADATA_URL' in settings.HELSEID
@@ -67,6 +77,37 @@ def check_helseid_settings(app_configs, **kwargs):
                 hint="You might want to set LOGIN_REDIRECT_URL in settings.py to control where users are redirected after login. Default is '/'.",
                 obj='settings',
                 id='helseid.W001',
+            )
+        )
+
+    if settings.SESSION_ENGINE == 'django.contrib.sessions.backends.signed_cookies':
+        errors.append(
+            checks.Warning(
+                "SESSION_ENGINE stores sessions in cookies, which are signed but not encrypted.",
+                hint="During login the session holds the DPoP private key and the PKCE code verifier. "
+                     "Use a server-side session engine.",
+                obj='settings',
+                id='helseid.W002',
+            )
+        )
+
+    samesite = settings.SESSION_COOKIE_SAMESITE
+    if samesite == 'Strict':
+        errors.append(
+            checks.Warning(
+                "SESSION_COOKIE_SAMESITE is 'Strict': logins will fail.",
+                hint="Browsers do not send the cookie on the redirect back from HelseID. Use 'Lax'.",
+                obj='settings',
+                id='helseid.W003',
+            )
+        )
+    elif samesite in (False, 'None'):
+        errors.append(
+            checks.Warning(
+                "SESSION_COOKIE_SAMESITE lets the session cookie be sent on cross-site requests.",
+                hint="Use 'Lax'.",
+                obj='settings',
+                id='helseid.W004',
             )
         )
     return errors

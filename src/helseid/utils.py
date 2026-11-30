@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 from urllib.parse import urlparse
 
@@ -20,12 +20,24 @@ HELSEID_ENVIRONMENTS = {
 # Without this, requests_oauth2client expects RS256.
 DEFAULT_ID_TOKEN_SIGNING_ALG = 'PS256'
 
+# Seconds to wait for HelseID's metadata and public keys.
+REQUEST_TIMEOUT = 10
+
+DEFAULT_SESSION_LIFETIME = 2 * 60 * 60  # seconds
+
+HPR_NUMBER_SCOPE = 'helseid://scopes/hpr/hpr_number'
+
 
 def get_server_metadata_url() -> str:
     config = settings.HELSEID
     if 'SERVER_METADATA_URL' in config:
         return config['SERVER_METADATA_URL']
     return HELSEID_ENVIRONMENTS[config['ENVIRONMENT']]
+
+
+def get_session_lifetime() -> timedelta:
+    """How long a session lasts, counted from the authentication at HelseID."""
+    return timedelta(seconds=settings.HELSEID.get('SESSION_LIFETIME', DEFAULT_SESSION_LIFETIME))
 
 
 def get_sts_url() -> str:
@@ -86,7 +98,7 @@ def get_helseid_client(request):
         cache_key = "helseid_server_metadata"
         server_metadata = cache.get(cache_key)
         if not server_metadata:
-            response = requests.get(get_server_metadata_url())
+            response = requests.get(get_server_metadata_url(), timeout=REQUEST_TIMEOUT)
             response.raise_for_status()
             server_metadata = response.json()
             cache.set(cache_key, server_metadata, 60 * 60 * 24)
@@ -107,6 +119,7 @@ def get_helseid_client(request):
         ),
     )
 
-    client.update_authorization_server_public_keys()
-    assert client.authorization_server_jwks, "client.authorization_server_jwks must not be empty"
+    client.update_authorization_server_public_keys(requests_kwargs={'timeout': REQUEST_TIMEOUT})
+    if not client.authorization_server_jwks:
+        raise RuntimeError("HelseID returned no public keys")
     return client
