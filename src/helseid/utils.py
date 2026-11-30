@@ -18,7 +18,7 @@ HELSEID_ENVIRONMENTS = {
 
 # The one algorithm accepted on ID tokens; the token header never chooses it.
 # Without this, requests_oauth2client expects RS256.
-DEFAULT_ID_TOKEN_SIGNING_ALG = 'PS256'
+DEFAULT_ID_TOKEN_SIGNING_ALG = 'PS256'  # noqa: S105
 
 # Seconds to wait for HelseID's metadata and public keys.
 REQUEST_TIMEOUT = 10
