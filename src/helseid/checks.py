@@ -69,4 +69,35 @@ def check_helseid_settings(app_configs, **kwargs):
                 id='helseid.W001',
             )
         )
+
+    if settings.SESSION_ENGINE == 'django.contrib.sessions.backends.signed_cookies':
+        errors.append(
+            checks.Warning(
+                "SESSION_ENGINE stores sessions in cookies, which are signed but not encrypted.",
+                hint="During login the session holds the DPoP private key and the PKCE code verifier. "
+                     "Use a server-side session engine.",
+                obj='settings',
+                id='helseid.W002',
+            )
+        )
+
+    samesite = settings.SESSION_COOKIE_SAMESITE
+    if samesite == 'Strict':
+        errors.append(
+            checks.Warning(
+                "SESSION_COOKIE_SAMESITE is 'Strict': logins will fail.",
+                hint="Browsers do not send the cookie on the redirect back from HelseID. Use 'Lax'.",
+                obj='settings',
+                id='helseid.W003',
+            )
+        )
+    elif samesite in (False, 'None'):
+        errors.append(
+            checks.Warning(
+                "SESSION_COOKIE_SAMESITE lets the session cookie be sent on cross-site requests.",
+                hint="Use 'Lax'.",
+                obj='settings',
+                id='helseid.W004',
+            )
+        )
     return errors

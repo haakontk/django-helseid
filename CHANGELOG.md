@@ -5,6 +5,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - Unreleased
+
+### Security
+- Users with `is_active=False` can no longer log in or keep using a session
+- The ID token issuer is now verified, and a callback without `iss` is rejected when HelseID says it always sends it
+- ID token validation no longer ignores `TypeError`
+- An authorization request can be used for one callback only, and only known callback parameters are processed
+- HelseID response bodies, tokens and codes are no longer logged; login responses are never cached
+- Fetching HelseID metadata and public keys now times out after 10 seconds
+
+### Added
+- System checks `helseid.W002`-`W004` for session settings that are unsafe or break login
+
+### Changed
+- Cancelled, denied or invalid logins return 400 or 403 instead of raising (HTTP 500); if HelseID is unreachable, 502
+- ID tokens without `auth_time` are rejected
+
+### Fixed
+- User and profile are created in one transaction
+
 ## [1.1.0] - 2026-11-30
 
 ### Added

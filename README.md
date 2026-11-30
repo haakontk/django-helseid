@@ -79,3 +79,25 @@ Django application for authenticating users with HelseID
    - `GET /login/` — initiates the HelseID authentication flow
    - `GET /authorize/` — handles the OAuth2 callback
    - `GET /logout/` — clears the local session
+
+## Security settings
+
+This package sets no cookies of its own; a login lives in Django's session. In production, use at least:
+
+```python
+SESSION_COOKIE_SECURE = True
+SESSION_COOKIE_HTTPONLY = True    # Django's default
+SESSION_COOKIE_SAMESITE = 'Lax'   # Django's default; 'Strict' breaks the redirect back from HelseID
+CSRF_COOKIE_SECURE = True
+SECURE_SSL_REDIRECT = True
+SECURE_HSTS_SECONDS = 31536000
+ALLOWED_HOSTS = ['your.domain']   # the callback URL is built from the request host
+```
+
+Do not use the `signed_cookies` session engine: during login the session holds the DPoP
+private key and the PKCE code verifier, and that engine does not encrypt them.
+
+Sessions expire 2 hours after the HelseID login. This overrides `SESSION_COOKIE_AGE` and
+`SESSION_EXPIRE_AT_BROWSER_CLOSE`.
+
+Run `python manage.py check --deploy` to verify your settings.
