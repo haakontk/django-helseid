@@ -15,6 +15,7 @@ classifiers = [
     "Topic :: Security",
     "License :: OSI Approved :: MIT License",
     "Framework :: Django :: 6.0",
+    "Framework :: Django :: 6.1",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
@@ -37,6 +38,7 @@ dev = [
     "coverage[toml]>=7.0",
     "django-environ>=0.12.0",
     "hatchling>=1.28.0",
+    "pip-audit>=2.9",
     "ruff>=0.9",
     "twine>=6.2.0",
 ]
@@ -48,6 +50,15 @@ build-backend = "hatchling.build"
 [tool.ruff]
 src = ["src"]
 
+[tool.ruff.lint]
+# Listed in full, so that a ruff upgrade does not change what is enforced.
+select = ["E4", "E7", "E9", "F", "B", "DJ", "S"]
+
+[tool.ruff.lint.per-file-ignores]
+"src/helseid/tests.py" = ["S101", "S105", "S106"]
+"src/core/settings_ci.py" = ["S105"]
+"src/helseid/models.py" = ["DJ001"]  # changing it needs a migration
+
 [tool.coverage.run]
 source = ["helseid"]
 omit = ["*/tests*", "*/migrations*"]
@@ -55,16 +66,9 @@ omit = ["*/tests*", "*/migrations*"]
 [tool.coverage.report]
 fail_under = 80
 
-[tool.hatch.build]
-exclude = [
-    "/src/core",
-    "manage.py",
-    "/docs",
-    "/tests",
-    "tests/",        # Alternatively, a trailing slash ensures only directories are matched
-    "*.pyc",         # Exclude files matching a pattern
-]
-
+[tool.hatch.build.targets.sdist]
+include = ["/src/helseid", "/CHANGELOG.md"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/helseid"]
+exclude = ["tests.py"]
