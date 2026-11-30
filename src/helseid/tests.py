@@ -12,10 +12,10 @@ from requests_oauth2client.exceptions import InvalidGrant
 from requests_oauth2client.serializers import AuthorizationRequestSerializer
 from requests_oauth2client.tokens import MismatchingIdTokenAlg
 
-from .backends import HelseIDBackend
+from .backends import HPR_NUMBER_CLAIM, HelseIDBackend
 from .checks import check_helseid_settings
 from .models import HelseIDProfile
-from .utils import REQUEST_TIMEOUT, CustomPrivateKeyJwt, get_helseid_client
+from .utils import HPR_NUMBER_SCOPE, REQUEST_TIMEOUT, CustomPrivateKeyJwt, get_helseid_client
 from .views import _authorization_request
 
 ISSUER = 'https://helseid-sts.test.nhn.no'
@@ -93,7 +93,7 @@ class HelseIDAuthTests(TestCase):
         session['helseid_az_request'] = AuthorizationRequestSerializer().dumps(self.az_request).decode()
         session.save()
 
-    def _callback(self, params=None, token_error=None, id_token=None, **token_kwargs):
+    def _callback(self, params=None, token_error=None, id_token=None, token_type='DPoP', **token_kwargs):
         """Send the browser back from HelseID and return our response."""
         self._store_az_request()
         token_kwargs.setdefault('nonce', self.az_request.nonce)
@@ -101,6 +101,7 @@ class HelseIDAuthTests(TestCase):
             access_token='access-token',
             id_token=id_token or make_id_token(**token_kwargs),
             _dpop_key=self.az_request.dpop_key,
+            token_type=token_type,
         )
         query = {'code': 'code', 'state': self.az_request.state, 'iss': ISSUER, **(params or {})}
         query = {k: v for k, v in query.items() if v is not None}
@@ -163,7 +164,16 @@ class HelseIDAuthTests(TestCase):
             'missing issuer': {'iss': None},
             'wrong audience': {'aud': 'other-client'},
             'wrong nonce': {'nonce': 'other'},
+            'missing nonce': {'nonce': None},
             'expired': {'exp': 1},
+            'missing audience': {'aud': None},
+            'extra audience': {'aud': ['test-client', 'other-client']},
+            'missing subject': {'sub': None},
+            'missing expiry': {'exp': None},
+            'missing iat': {'iat': None},
+            'iat in the future': {'iat': 9999999999},
+            'auth_time in the future': {'auth_time': 9999999999},
+            'auth_time too old': {'auth_time': 1760000000},
             'missing auth_time': {'auth_time': None},
             'malformed auth_time': {'auth_time': 'now'},
             'forged signature': {'key': forged_key},
@@ -173,6 +183,45 @@ class HelseIDAuthTests(TestCase):
             with self.subTest(name):
                 self.assertLoginRejected(self._callback(**kwargs), 403)
         self.assertFalse(HelseIDProfile.objects.exists())
+
+    def test_access_token_must_be_dpop_bound(self):
+        self.assertLoginRejected(self._callback(token_type='Bearer'), 403)
+
+    def test_session_lifetime_setting(self):
+        auth_time = datetime.now(timezone.utc) - timedelta(minutes=10)
+        with override_settings(HELSEID={**HELSEID_SETTINGS, 'SESSION_LIFETIME': 1800}):
+            self._callback(auth_time=int(auth_time.timestamp()))
+        self.assertAlmostEqual(
+            self.client.session.get_expiry_date(),
+            auth_time + timedelta(minutes=30),
+            delta=timedelta(seconds=5),
+        )
+
+    def test_authentication_older_than_the_session_lifetime_is_rejected(self):
+        auth_time = datetime.now(timezone.utc) - timedelta(minutes=10)
+        with override_settings(HELSEID={**HELSEID_SETTINGS, 'SESSION_LIFETIME': 300}):
+            self.assertLoginRejected(self._callback(auth_time=int(auth_time.timestamp())), 403)
+
+    def _login_with_hpr(self, hpr_number, scope):
+        with override_settings(HELSEID={**HELSEID_SETTINGS, 'SCOPE': scope}):
+            response = self._callback(**{HPR_NUMBER_CLAIM: hpr_number})
+        self.assertEqual(response.status_code, 302)
+        return HelseIDProfile.objects.get(subject='user-1').hpr_number
+
+    def test_hpr_number_follows_helseid_on_every_login(self):
+        scope = ['openid', HPR_NUMBER_SCOPE]
+        self.assertEqual(self._login_with_hpr('111', scope), '111')
+        with self.assertLogs('helseid', 'WARNING') as logs:
+            self.assertEqual(self._login_with_hpr('222', scope), '222')
+            self.assertIsNone(self._login_with_hpr(None, scope))
+        self.assertNotIn('222', ''.join(logs.output))
+        for invalid in ('', 333, ['333']):
+            with self.subTest(invalid):
+                self.assertIsNone(self._login_with_hpr(invalid, scope))
+
+    def test_hpr_number_is_kept_without_the_scope(self):
+        HelseIDProfile.objects.create(user=self.user, subject='user-1', hpr_number='111')
+        self.assertEqual(self._login_with_hpr(None, ['openid']), '111')
 
     def test_type_error_during_validation_is_not_ignored(self):
         with patch.object(BearerToken, 'validate_id_token', side_effect=TypeError):
@@ -323,6 +372,11 @@ class HelseIDSystemCheckTests(TestCase):
     def test_login_redirect_url_warning_not_present_when_set(self):
         errors = check_helseid_settings(None)
         self.assertFalse(any(e.id == 'helseid.W001' for e in errors))
+
+    def test_session_lifetime_check(self):
+        for value, valid in ((60, True), (0, False), (-1, False), ('60', False), (True, False), (None, False)):
+            with self.subTest(value), override_settings(HELSEID={**HELSEID_SETTINGS, 'SESSION_LIFETIME': value}):
+                self.assertEqual('helseid.E004' not in {e.id for e in check_helseid_settings(None)}, valid)
 
     def test_session_setting_warnings(self):
         cases = (

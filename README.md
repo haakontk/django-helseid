@@ -97,7 +97,11 @@ ALLOWED_HOSTS = ['your.domain']   # the callback URL is built from the request h
 Do not use the `signed_cookies` session engine: during login the session holds the DPoP
 private key and the PKCE code verifier, and that engine does not encrypt them.
 
-Sessions expire 2 hours after the HelseID login. This overrides `SESSION_COOKIE_AGE` and
+Sessions expire 2 hours after the user authenticated at HelseID. Change this with the number of
+seconds in `HELSEID['SESSION_LIFETIME']`. It overrides `SESSION_COOKIE_AGE` and
 `SESSION_EXPIRE_AT_BROWSER_CLOSE`.
+
+When the scope `helseid://scopes/hpr/hpr_number` is requested, the stored HPR number follows
+HelseID on every login, and is cleared if HelseID no longer returns one.
 
 Run `python manage.py check --deploy` to verify your settings.

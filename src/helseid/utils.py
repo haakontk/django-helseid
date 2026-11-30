@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 from urllib.parse import urlparse
 
@@ -23,12 +23,21 @@ DEFAULT_ID_TOKEN_SIGNING_ALG = 'PS256'
 # Seconds to wait for HelseID's metadata and public keys.
 REQUEST_TIMEOUT = 10
 
+DEFAULT_SESSION_LIFETIME = 2 * 60 * 60  # seconds
+
+HPR_NUMBER_SCOPE = 'helseid://scopes/hpr/hpr_number'
+
 
 def get_server_metadata_url() -> str:
     config = settings.HELSEID
     if 'SERVER_METADATA_URL' in config:
         return config['SERVER_METADATA_URL']
     return HELSEID_ENVIRONMENTS[config['ENVIRONMENT']]
+
+
+def get_session_lifetime() -> timedelta:
+    """How long a session lasts, counted from the authentication at HelseID."""
+    return timedelta(seconds=settings.HELSEID.get('SESSION_LIFETIME', DEFAULT_SESSION_LIFETIME))
 
 
 def get_sts_url() -> str:

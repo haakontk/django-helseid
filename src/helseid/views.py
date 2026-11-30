@@ -19,7 +19,7 @@ from requests_oauth2client.exceptions import (
 from requests_oauth2client.serializers import AuthorizationRequestSerializer
 from requests_oauth2client.tokens import InvalidIdToken
 
-from .utils import get_helseid_client
+from .utils import get_helseid_client, get_session_lifetime
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +27,9 @@ logger = logging.getLogger(__name__)
 # parameter it gets on to AuthorizationResponse, where names such as `issuer`
 # or `nonce` would collide with the values we expect.
 CALLBACK_PARAMS = ("code", "state", "iss", "error", "error_description")
+
+# How far HelseID's clock may be ahead of ours.
+CLOCK_SKEW = datetime.timedelta(seconds=60)
 
 
 def home(request):
@@ -59,6 +62,29 @@ def login(request):
     return redirect(par_response.uri)
 
 
+def _check_claims(client, token, az_request, id_token):
+    """
+    Checks that requests_oauth2client skips. It verifies most claims only if
+    they are present, and the issuer not at all, as validate_callback() leaves
+    az_response.issuer empty.
+    """
+    def require(condition, message):
+        if not condition:
+            raise InvalidIdToken(message, id_token, token)
+
+    now = datetime.datetime.now(datetime.timezone.utc)
+    require(token.token_type.lower() == "dpop", "access token is not DPoP-bound")
+    require(az_request.issuer and id_token.issuer == az_request.issuer, "unexpected issuer")
+    require(id_token.audiences == [client.client_id], "unexpected audience")
+    require(id_token.subject, "missing sub")
+    require(id_token.expires_at is not None, "missing exp")
+    require(id_token.issued_at is not None, "missing iat")
+    require(id_token.issued_at <= now + CLOCK_SKEW, "issued in the future")
+    require(id_token.auth_datetime is not None, "missing auth_time")
+    require(id_token.auth_datetime <= now + CLOCK_SKEW, "auth_time in the future")
+    require(id_token.auth_datetime + get_session_lifetime() > now, "authentication is too old")
+
+
 def _validate_id_token(client, token, az_request, az_response):
     """Validate the ID Token and return it. Raises on any failure."""
     # requests_oauth2client's DPoPToken.validate_id_token() does all its checks
@@ -70,12 +96,7 @@ def _validate_id_token(client, token, az_request, az_response):
     ).validate_id_token(client, az_response)
     id_token = validated.id_token
 
-    # validate_callback() leaves az_response.issuer empty, so the library skips
-    # its issuer check.
-    if not az_request.issuer or id_token.issuer != az_request.issuer:
-        raise InvalidIdToken("unexpected issuer", id_token, token)
-    if id_token.auth_datetime is None:
-        raise InvalidIdToken("missing auth_time", id_token, token)
+    _check_claims(client, token, az_request, id_token)
     return id_token
 
 
@@ -123,8 +144,8 @@ def auth(request):
         return HttpResponse("Authentication failed.", status=403)
 
     django_login(request, user)
-    # Set session expiry to 2 hours from the authentication time
-    request.session.set_expiry(id_token.auth_datetime + datetime.timedelta(hours=2))
+    # Counted from the authentication, not from now
+    request.session.set_expiry(id_token.auth_datetime + get_session_lifetime())
     return redirect(getattr(settings, "LOGIN_REDIRECT_URL", "/"))
 
 

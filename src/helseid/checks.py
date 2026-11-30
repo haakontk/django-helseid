@@ -1,7 +1,7 @@
 from django.core import checks
 from django.conf import settings
 
-from .utils import HELSEID_ENVIRONMENTS
+from .utils import DEFAULT_SESSION_LIFETIME, HELSEID_ENVIRONMENTS
 
 
 def check_helseid_settings(app_configs, **kwargs):
@@ -25,6 +25,16 @@ def check_helseid_settings(app_configs, **kwargs):
                         id=f'helseid.E002_{key}',
                     )
                 )
+
+        lifetime = settings.HELSEID.get('SESSION_LIFETIME', DEFAULT_SESSION_LIFETIME)
+        if type(lifetime) is not int or lifetime <= 0:
+            errors.append(
+                checks.Error(
+                    "HELSEID['SESSION_LIFETIME'] must be a positive whole number of seconds.",
+                    obj='settings',
+                    id='helseid.E004',
+                )
+            )
 
         has_environment = 'ENVIRONMENT' in settings.HELSEID
         has_url = 'SERVER_METADATA_URL' in settings.HELSEID
