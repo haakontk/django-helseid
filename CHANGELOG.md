@@ -16,11 +16,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fetching HelseID metadata and public keys now times out after 10 seconds
 
 ### Added
-- System checks `helseid.W002`-`W004` for session settings that are unsafe or break login
+- Optional `HELSEID['SESSION_LIFETIME']` setting, in seconds (default 2 hours, as before)
+- System checks `helseid.E004` for that setting and `helseid.W002`-`W004` for session settings that are unsafe or break login
 
 ### Changed
 - Cancelled, denied or invalid logins return 400 or 403 instead of raising (HTTP 500); if HelseID is unreachable, 502
-- ID tokens without `auth_time` are rejected
+- ID tokens are rejected unless they are for this client only, have `sub`, `exp`, `iat` and `auth_time`,
+  and the authentication is neither in the future nor older than the session lifetime
+- The HPR number is updated from HelseID on every login, and cleared if HelseID no longer returns one
+  (only when the HPR number scope is requested)
 
 ### Fixed
 - User and profile are created in one transaction
