@@ -55,7 +55,7 @@ src = ["src"]
 select = ["E4", "E7", "E9", "F", "B", "DJ", "S"]
 
 [tool.ruff.lint.per-file-ignores]
-"src/helseid/tests.py" = ["S101", "S105", "S106"]
+"src/helseid/tests.py" = ["S101", "S105", "S106", "S107"]
 "src/core/settings_ci.py" = ["S105"]
 "src/helseid/models.py" = ["DJ001"]  # changing it needs a migration
 
