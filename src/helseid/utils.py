@@ -16,6 +16,10 @@ HELSEID_ENVIRONMENTS = {
     'production': 'https://helseid-sts.nhn.no/.well-known/openid-configuration',
 }
 
+# The one algorithm accepted on ID tokens; the token header never chooses it.
+# Without this, requests_oauth2client expects RS256.
+DEFAULT_ID_TOKEN_SIGNING_ALG = 'PS256'
+
 
 def get_server_metadata_url() -> str:
     config = settings.HELSEID
@@ -98,6 +102,9 @@ def get_helseid_client(request):
         redirect_uri=redirect_uri,
         auth=auth,
         dpop_bound_access_tokens=True,
+        id_token_signed_response_alg=settings.HELSEID.get(
+            'ID_TOKEN_SIGNING_ALG', DEFAULT_ID_TOKEN_SIGNING_ALG
+        ),
     )
 
     client.update_authorization_server_public_keys()

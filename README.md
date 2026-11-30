@@ -56,6 +56,16 @@ Django application for authenticating users with HelseID
    }
    ```
 
+   ID tokens must be signed with `PS256` by default. HelseID production is planned to
+   switch from `RS256` to `PS256` on 11 January 2027; to log in against production
+   before that, override the expected algorithm:
+   ```python
+   HELSEID = {
+       ...
+       'ID_TOKEN_SIGNING_ALG': 'RS256',
+   }
+   ```
+
 5. Include the URL configuration in your `urls.py`:
    ```python
    from django.urls import path, include
